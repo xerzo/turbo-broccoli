@@ -1,6 +1,10 @@
+import errno
 import json
 import logging
 import os
+import shutil
+import sqlite3
+import tempfile
 import requests
 import feedparser
 import dbm
@@ -132,10 +136,18 @@ class Entry:
 
 def parse_rss_entries(feed_url, base_url=None, user_agent=DEFAULT_USER_AGENT):
     """Parse RSS/Atom feed into normalized entries."""
-    d = feedparser.parse(feed_url, agent=user_agent)
+    if feed_url.startswith(("http://", "https://")):
+        headers = {"User-Agent": user_agent}
+        res = requests.get(feed_url, headers=headers, timeout=30)
+        res.raise_for_status()
+        d = feedparser.parse(res.content)
+    else:
+        d = feedparser.parse(feed_url, agent=user_agent)
+
     entries = []
     for e in d.entries[::-1]:
-        link_href = _first(lnk['href'] for lnk in e.links if lnk.type == "text/html")
+        links = e.get("links", [])
+        link_href = _first(lnk.get("href") for lnk in links if lnk.get("type") == "text/html")
         if not link_href:
             continue
 
@@ -144,16 +156,15 @@ def parse_rss_entries(feed_url, base_url=None, user_agent=DEFAULT_USER_AGENT):
             link_href = base_url.rstrip("/") + link_href
 
         # Clean HTML from description
-        description = unescape(e.description)
+        description = unescape(e.get("description", "") or "")
         soup = BeautifulSoup(description, 'html.parser')
         body = soup.get_text(separator='\n', strip=True)
         body = re.sub(r'\n+', '\n', body)
 
-        author = re.sub(r"@\w+", "", e.author).strip() if hasattr(e, 'author') else "Unknown"
-        title = e.title
-        # Strip "Re: " prefix if present
-        if title.startswith("Re: "):
-            title = title[4:]
+        author_raw = e.get("author") or ""
+        author = re.sub(r"@\w+", "", author_raw).strip() or "Unknown"
+        raw_title = e.get("title", "") or ""
+        title = raw_title[4:] if raw_title.startswith("Re: ") else raw_title
 
         published = e.get("published") or e.get("updated") or e.get("created")
         created_at = format_datetime(published) if published else None
@@ -164,7 +175,7 @@ def parse_rss_entries(feed_url, base_url=None, user_agent=DEFAULT_USER_AGENT):
             author=author,
             body=body,
             link=link_href,
-            is_reply=e.title.startswith("Re: "),
+            is_reply=raw_title.startswith("Re: "),
             created_at=created_at,
         ))
     return entries
@@ -182,13 +193,13 @@ def parse_api_entries(feed_url, base_url=None, user_agent=DEFAULT_USER_AGENT):
     res.raise_for_status()
     data = res.json()
 
-    items = data.get("data", {}).get("items", [])
+    items = (data.get("data") or {}).get("items") or []
     entries = []
     for item in reversed(items):
         item_id = item.get("id", "")
-        author_info = item.get("author", {})
+        author_info = item.get("author") or {}
         author = author_info.get("name", "Unknown")
-        target = item.get("target", {})
+        target = item.get("target") or {}
         href = target.get("href", "")
         title = target.get("label", "")
         body = item.get("body", "")
@@ -213,10 +224,194 @@ def parse_api_entries(feed_url, base_url=None, user_agent=DEFAULT_USER_AGENT):
             body=body,
             link=link,
             is_reply=parent is not None,
-            reply_to=parent.get("authorName") if parent else None,
+            reply_to=parent.get("authorName") if isinstance(parent, dict) else None,
             created_at=created_at,
         ))
     return entries
+
+
+# ── Database ─────────────────────────────────────────────────────
+
+SQLITE_HEADER = b"SQLite format 3\x00"
+
+
+def _is_sqlite_file(path: str) -> bool:
+    """Return True if path exists and begins with the SQLite 3 file header."""
+    if not os.path.isfile(path) or os.path.getsize(path) < len(SQLITE_HEADER):
+        return False
+    with open(path, "rb") as f:
+        return f.read(len(SQLITE_HEADER)) == SQLITE_HEADER
+
+
+def _is_lock_error(exc: Exception) -> bool:
+    """Return True if exception represents EAGAIN / file-lock contention."""
+    return (
+        getattr(exc, "errno", None) in (errno.EAGAIN, errno.EWOULDBLOCK)
+        or "Resource temporarily unavailable" in str(exc)
+    )
+
+
+def _read_dbm_keys(path: str) -> List[str]:
+    """Open a legacy dbm database read-only and decode all keys."""
+    with dbm.open(path, "r") as old_db:
+        return [
+            k.decode("utf-8", errors="replace") if isinstance(k, bytes) else str(k)
+            for k in old_db.keys()
+        ]
+
+
+def _read_legacy_dbm_keys(db_file: str) -> List[str]:
+    """Read all keys from a legacy dbm/gdbm database, retrying briefly if locked."""
+    for attempt in range(1, 4):
+        try:
+            return _read_dbm_keys(db_file)
+        except Exception as exc:
+            if not _is_lock_error(exc):
+                raise
+            if attempt < 3:
+                logger.warning(
+                    "Legacy dbm database '%s' is locked (attempt %d/3); retrying...",
+                    db_file, attempt,
+                )
+                sleep(1)
+
+    # If another stale process/container still holds a gdbm advisory lock on the inode,
+    # try reading from a snapshot copy so migration preserves posted history.
+    logger.warning(
+        "Database '%s' is still locked by another process (check for duplicate containers). "
+        "Attempting read-only migration from a temporary snapshot...",
+        db_file,
+    )
+    with tempfile.TemporaryDirectory() as tmpdir:
+        base_name = os.path.basename(db_file)
+        copy_base = os.path.join(tmpdir, base_name)
+        shutil.copy2(db_file, copy_base)
+        for ext in (".dir", ".pag", ".dat", ".bak"):
+            sibling = f"{db_file}{ext}"
+            if os.path.isfile(sibling):
+                shutil.copy2(sibling, f"{copy_base}{ext}")
+        return _read_dbm_keys(copy_base)
+
+
+def _ensure_posted_schema(conn: sqlite3.Connection) -> None:
+    """Create the posted_entries dedup table if missing."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS posted_entries (
+            entry_id TEXT PRIMARY KEY,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+
+
+class PostedDB:
+    """SQLite-backed dedup store with automatic migration from legacy dbm/gdbm files."""
+
+    def __init__(self, db_file: str):
+        self.db_file = db_file
+        self.conn: Optional[sqlite3.Connection] = None
+
+        parent_dir = os.path.dirname(db_file)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+
+        if os.path.exists(db_file) and os.path.getsize(db_file) > 0 and not _is_sqlite_file(db_file):
+            self._migrate_from_dbm(db_file)
+
+        conn = sqlite3.connect(db_file, timeout=30.0)
+        self.conn = conn
+        try:
+            _ensure_posted_schema(conn)
+            self._migrate_from_dbm_sqlite_if_needed(conn)
+            conn.commit()
+        except Exception:
+            self.close()
+            raise
+
+    def _migrate_from_dbm(self, db_file: str) -> None:
+        """Convert an existing gdbm/ndbm/dumb file into SQLite and keep a backup."""
+        keys = _read_legacy_dbm_keys(db_file)
+        tmp_sqlite = f"{db_file}.sqlite.tmp"
+        if os.path.exists(tmp_sqlite):
+            os.remove(tmp_sqlite)
+
+        tmp_conn = sqlite3.connect(tmp_sqlite, timeout=30.0)
+        try:
+            _ensure_posted_schema(tmp_conn)
+            tmp_conn.executemany(
+                "INSERT OR IGNORE INTO posted_entries (entry_id) VALUES (?)",
+                [(k,) for k in keys],
+            )
+            tmp_conn.commit()
+        except Exception:
+            tmp_conn.close()
+            if os.path.exists(tmp_sqlite):
+                os.remove(tmp_sqlite)
+            raise
+        tmp_conn.close()
+
+        backup_path = f"{db_file}.dbm.bak"
+        os.replace(db_file, backup_path)
+        os.replace(tmp_sqlite, db_file)
+        logger.info(
+            "Migrated %d entries from legacy dbm '%s' to SQLite (backup: '%s').",
+            len(keys), db_file, backup_path,
+        )
+
+    def _migrate_from_dbm_sqlite_if_needed(self, conn: sqlite3.Connection) -> None:
+        """Migrate keys if the file was created by Python 3.13+ dbm.sqlite3 (table 'Dict')."""
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='Dict' LIMIT 1"
+        ).fetchone()
+        if not row:
+            return
+
+        rows = conn.execute("SELECT key FROM Dict").fetchall()
+        keys = [
+            (k.decode("utf-8", errors="replace") if isinstance(k, bytes) else str(k),)
+            for (k,) in rows
+        ]
+        conn.executemany(
+            "INSERT OR IGNORE INTO posted_entries (entry_id) VALUES (?)",
+            keys,
+        )
+        conn.execute("DROP TABLE Dict")
+        logger.info("Migrated %d entries from legacy dbm.sqlite3 Dict table.", len(keys))
+
+    def __contains__(self, entry_id: str) -> bool:
+        if self.conn is None:
+            raise RuntimeError("Database connection is closed")
+        row = self.conn.execute(
+            "SELECT 1 FROM posted_entries WHERE entry_id = ? LIMIT 1",
+            (entry_id,),
+        ).fetchone()
+        return row is not None
+
+    def mark_posted(self, entry_id: str) -> None:
+        if self.conn is None:
+            raise RuntimeError("Database connection is closed")
+        self.conn.execute(
+            "INSERT OR IGNORE INTO posted_entries (entry_id) VALUES (?)",
+            (entry_id,),
+        )
+        self.conn.commit()
+
+    def __setitem__(self, entry_id: str, value: str) -> None:
+        self.mark_posted(entry_id)
+
+    def close(self) -> None:
+        if self.conn is not None:
+            try:
+                self.conn.close()
+            finally:
+                self.conn = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
 
 
 # ── Bot ──────────────────────────────────────────────────────────
@@ -238,14 +433,18 @@ class FeedBot:
                 db_file, db_file
             )
             db_file = os.path.join(db_file, "feed.db")
-        else:
-            parent_dir = os.path.dirname(db_file)
-            if parent_dir:
-                os.makedirs(parent_dir, exist_ok=True)
 
-        # Use flag 'n' if the file exists but is 0-bytes to prevent 'db type could not be determined'
-        flag = 'n' if (os.path.exists(db_file) and os.path.getsize(db_file) == 0) else 'c'
-        self.db = dbm.open(db_file, flag)
+        self.db = PostedDB(db_file)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+
+    def close(self):
+        if getattr(self, "db", None) is not None:
+            self.db.close()
 
     def run(self):
         for feed in self.config.feeds:
@@ -304,7 +503,8 @@ class FeedBot:
         data = {'chat_id': chat_id, 'text': message, 'parse_mode': 'html'}
 
         for attempt in range(1, MAX_RETRIES + 1):
-            res = requests.post(url, data).json()
+            resp = requests.post(url, data=data, timeout=30)
+            res = resp.json()
 
             if res.get("ok"):
                 return
@@ -331,8 +531,8 @@ def _first(seq):
 
 def main():
     config = Config.from_file("config.json")
-    bot = FeedBot(config)
-    bot.run()
+    with FeedBot(config) as bot:
+        bot.run()
 
 
 if __name__ == "__main__":

@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.1.1] - 2026-12-08
+
+### 🐛 `tg-comment` Database Lock & Long-Run Reliability Fix
+
+Resolved `_gdbm.error: [Errno 11] Resource temporarily unavailable` on `data/tg-feed-bot.db` during long production runs by replacing exclusive-locked `dbm`/`gdbm` handles with explicit-lifecycle `sqlite3` storage and adding network timeouts.
+
+### Fixed
+- **Database Lock Contention (`_gdbm` Errno 11) in `tg-comment/anidl.py`** — Replaced `dbm.open()` (`_gdbm` in Python 3.12 containers, which holds exclusive non-blocking file locks and was never closed) with a `PostedDB` store backed by Python's built-in `sqlite3` (`timeout=30.0`), closing deterministically via context manager (`with FeedBot(config) as bot:`) after every polling cycle.
+- **Automatic Legacy DB Migration** — Added transparent one-time migration in `PostedDB` to import existing keys from both legacy `dbm`/`gdbm` files (saving a `.dbm.bak` backup and falling back to a snapshot copy if locked) and Python 3.13 `dbm.sqlite3` (`Dict` table) databases without losing posted history.
+- **Missing HTTP Timeouts in `tg-comment/anidl.py`** — Switched HTTP(S) RSS fetching in `parse_rss_entries()` to `requests.get(..., timeout=30)` before `feedparser.parse(res.content)` and added `timeout=30` to `requests.post()` in `send_telegram_message()`, preventing stalled connections from hanging a cycle indefinitely.
+- **Null-Safe RSS & JSON Field Parsing** — Guarded optional/null fields (`links`, `description`, `author`, `title`, `data`, `target`, `parent`) in `parse_rss_entries()` and `parse_api_entries()`.
+
 ## [2.1.0] - 2026-11-07
 
 ### 🔒 Security, Multi-Feed API Support, & Unified Service Refactor
